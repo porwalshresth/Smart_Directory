@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AI Smart Directory</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.85rem; }
+    button { cursor: pointer; padding: 0.35rem 0.7rem; }
+    #filters button { margin: 0.2rem 0.25rem 0.2rem 0; }
+    li { margin-bottom: 0.75rem; padding-bottom: 0.6rem; border-bottom: 1px solid #e5e7eb; }
+    .summary { color: #4b5563; font-size: 0.92rem; margin: 0.2rem 0; }
+    code { background: #f3f4f6; padding: 0.1rem 0.35rem; border-radius: 4px; margin-right: 0.25rem; }
+    .del { color: #b91c1c; border: none; background: transparent; font-weight: bold; margin-left: 0.5rem; }
+  </style>
+</head>
+<body>
+  <h2>AI Smart Directory</h2>
+
+  <div class="row">
+    <input id="folderInput" type="file" webkitdirectory multiple />
+    <button id="uploadBtn" onclick="upload()">Upload & Auto-Tag Folder</button>
+    <span id="status" style="color: #4b5563; font-size: 0.9rem;"></span>
+  </div>
+
+  <div class="row">
+    <input id="searchBox" placeholder="Search by meaning, objects (dice, calculator), or keywords..." style="flex: 1; min-width: 260px; padding: 0.35rem;" onkeydown="if (event.key === 'Enter') search()" />
+    <button onclick="search()">Semantic Search</button>
+    <button onclick="document.getElementById('searchBox').value=''; loadFiles()">Reset</button>
+  </div>
+
+  <div id="filters" style="margin: 1rem 0;"></div>
+  <ul id="fileList" style="padding-left: 1.2rem;"></ul>
+
+  <script>
+    const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    const IGNORE_DIRS = new Set([".git", "venv", ".venv", "node_modules", "__pycache__", ".idea", ".vscode", ".pytest_cache"]);
+    const IGNORE_FILES = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
+    const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"]);
+
+    function isIgnoredPath(relPath) {
+      const parts = relPath.split("/");
+      if (IGNORE_FILES.has(parts[parts.length - 1])) return true;
+      return parts.some(p => p.startsWith(".") || IGNORE_DIRS.has(p));
+    }
+
+    function isImageFile(name) {
+      const dot = name.lastIndexOf(".");
+      return dot !== -1 && IMAGE_EXTS.has(name.slice(dot).toLowerCase());
+    }
+
+    function renderItems(items, emptyMsg = "No files indexed yet.") {
+      const list = document.getElementById("fileList");
+      if (!items.length) {
+        list.innerHTML = `<li>${esc(emptyMsg)}</li>`;
+        return;
+      }
+      list.innerHTML = items.map(i => `
+        <li>
+          <a href="/open?path=${encodeURIComponent(i.path)}" target="_blank"><strong>${esc(i.path)}</strong></a>
+          ${i.score !== undefined ? `<em>(score: ${i.score})</em>` : ""}
+          <button class="del" title="Remove file" onclick="removeFile(${JSON.stringify(i.path)})">×</button>
+          ${i.summary ? `<div class="summary">${esc(i.summary)}</div>` : ""}
+          <div>${i.tags.map(t => `<code>#${esc(t)}</code>`).join(" ")}</div>
+        </li>
+      `).join("");
+    }
+
+    async function upload() {
+      const allFiles = Array.from(document.getElementById("folderInput").files);
+      if (!allFiles.length) return;
+
+      const validFiles = allFiles.filter(f => !isIgnoredPath(f.webkitRelativePath));
+      const skipped = allFiles.length - validFiles.length;
+      const imageFiles = validFiles.filter(f => isImageFile(f.name));
+      const stagedPaths = new Set();
+
+      const btn = document.getElementById("uploadBtn");
+      const status = document.getElementById("status");
+      btn.disabled = true;
+
+      // Pass 1: Vision + OCR on all images while Moondream stays warm in RAM
+      for (let i = 0; i < imageFiles.length; i++) {
+        const f = imageFiles[i];
+        const isLastImage = (i === imageFiles.length - 1);
+        status.textContent = `Pass 1/2 (Vision): ${i + 1}/${imageFiles.length} — ${f.webkitRelativePath}...`;
+
+        const form = new FormData();
+        form.append("file", f);
+        form.append("rel_path", f.webkitRelativePath);
+        form.append("unload_after", isLastImage ? "true" : "false");
+
+        try {
+          const res = await fetch("/stage-image", { method: "POST", body: form });
+          if (res.ok) stagedPaths.add(f.webkitRelativePath);
+        } catch (err) {
+          console.error("Vision pass failed:", f.webkitRelativePath, err);
+        }
+      }
+
+      // Pass 2: Structured tags + summary across all files while qwen2.5:1.5b stays warm
+      let indexed = 0;
+      const failedNames = [];
+      for (let i = 0; i < validFiles.length; i++) {
+        const f = validFiles[i];
+        const isLastFile = (i === validFiles.length - 1);
+        status.textContent = `Pass 2/2 (Tagging): ${i + 1}/${validFiles.length} — ${f.webkitRelativePath}...`;
+
+        const form = new FormData();
+        form.append("rel_path", f.webkitRelativePath);
+        form.append("unload_after", isLastFile ? "true" : "false");
+        if (!stagedPaths.has(f.webkitRelativePath)) {
+          form.append("file", f);
+        }
+
+        try {
+          const res = await fetch("/index-file", { method: "POST", body: form });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          indexed++;
+        } catch (err) {
+          console.error("Index pass failed:", f.webkitRelativePath, err);
+          failedNames.push(f.name);
+        }
+      }
+
+      const failNote = failedNames.length ? `, ${failedNames.length} failed (${failedNames.join(", ")})` : "";
+      status.textContent = `Done: ${indexed} indexed, ${skipped} skipped${failNote}.`;
+      btn.disabled = false;
+      await loadFiles();
+    }
+
+    async function loadFiles(tag = "") {
+      const res = await fetch("/files" + (tag ? `?tag=${encodeURIComponent(tag)}` : ""));
+      const items = await res.json();
+
+      if (!tag) {
+        const allTags = [...new Set(items.flatMap(i => i.tags))];
+        document.getElementById("filters").innerHTML =
+          `<button onclick="loadFiles()">All</button> ` +
+          allTags.map(t => `<button onclick="loadFiles(${JSON.stringify(t)})">#${esc(t)}</button>`).join("");
+      }
+      renderItems(items);
+    }
+
+    async function search() {
+      const q = document.getElementById("searchBox").value.trim();
+      if (!q) return loadFiles();
+      const res = await fetch(`/search?q=${encodeURIComponent(q)}`);
+      const items = await res.json();
+      renderItems(items, "No matching files found.");
+    }
+
+    async function removeFile(path) {
+      await fetch(`/files?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+      loadFiles();
+    }
+
+    loadFiles();
+  </script>
+</body>
+</html>
